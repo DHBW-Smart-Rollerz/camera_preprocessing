@@ -14,6 +14,7 @@ from rcl_interfaces.msg import ParameterDescriptor
 from rclpy.node import Node
 from rclpy.parameter import Parameter
 from sensor_msgs.msg import Image
+from std_msgs.msg import Header
 from timing.timer import Timer
 
 from camera_preprocessing.transformation.birds_eyed_view import Birdseye
@@ -227,11 +228,10 @@ class CameraPreprocessing(Node):
             cv_img = self.calibration.downscale_image(cv_img)
 
         with Timer(name="Thresh", filter_strength=40):
-            cv_img = self.adjust_brightness(cv_img, 50)
+            cv_img = self.adjust_brightness(cv_img, 40)
 
         with Timer(name="undistortion", filter_strength=40):
             img_undistorted = self.distorter.undistort_image(cv_img)
-        self.publish_image_undistorted(img_undistorted)
 
         with Timer(name="birds_eye", filter_strength=40):
             img_birds_eye = self.bird.transform_img(img_undistorted)
@@ -242,8 +242,10 @@ class CameraPreprocessing(Node):
                 img_bev_views.append(view.warp(img_undistorted))
 
         with Timer(name="publish", filter_strength=40):
-            self.publish_image_undistorted(img_undistorted)
-            self.publish_image_birds_eye(img_birds_eye)
+            # All images keep the header of the raw image, so every result
+            # computed from them can be traced back to the camera frame
+            self.publish_image_undistorted(img_undistorted, image.header)
+            self.publish_image_birds_eye(img_birds_eye, image.header)
             for (_, publisher), img_view in zip(
                 self.bev_views, img_bev_views, strict=True
             ):
@@ -253,22 +255,24 @@ class CameraPreprocessing(Node):
 
         Timer().print()
 
-    def publish_image_undistorted(self, image_cv2: np.ndarray) -> None:
+    def publish_image_undistorted(self, image_cv2: np.ndarray, header: Header) -> None:
         """Publish the undistorted image.
 
         Args:
             image_cv2: Image to publish in OpenCV format.
+            header: Header of the raw camera image the image was computed from.
         """
-        image_msg = self.bridge.cv2_to_imgmsg(image_cv2, "8UC1")
+        image_msg = self.bridge.cv2_to_imgmsg(image_cv2, "8UC1", header=header)
         self.undistorted_image_publisher.publish(image_msg)
 
-    def publish_image_birds_eye(self, image_cv2: np.ndarray) -> None:
+    def publish_image_birds_eye(self, image_cv2: np.ndarray, header: Header) -> None:
         """Publish the bird's eye view image.
 
         Args:
             image_cv2: Image to publish in OpenCV format.
+            header: Header of the raw camera image the image was computed from.
         """
-        image_msg = self.bridge.cv2_to_imgmsg(image_cv2, "8UC1")
+        image_msg = self.bridge.cv2_to_imgmsg(image_cv2, "8UC1", header=header)
         self.birds_eye_publisher.publish(image_msg)
 
 
