@@ -8,7 +8,6 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 import cv2
-import numpy as np
 import rclpy
 from ament_index_python.packages import get_package_share_directory
 from cv_bridge import CvBridge, CvBridgeError
@@ -34,6 +33,7 @@ from camera_preprocessing.transformation.region_birdseye import (
 )
 
 if TYPE_CHECKING:
+    import numpy as np
     from rclpy.publisher import Publisher
 
 # Sources of an additional bird's eye view
@@ -41,6 +41,9 @@ SOURCE_RAW = "raw"  # One remap from the raw image (own calibration possible)
 SOURCE_UNDISTORTED = "undistorted"  # Warp of the undistorted image (calib.bin)
 # Queue depth of the images: only the newest image is processed, older ones are dropped
 IMAGE_QUEUE = 1
+# Mean brightness [0, 255] of the images of the regular pipeline. The views with
+# the source "raw" use TARGET_BRIGHTNESS, the brightness of their training data
+PIPELINE_BRIGHTNESS = 40
 
 
 class BevView:
@@ -277,23 +280,6 @@ class CameraPreprocessing(Node):
         )
         return topic
 
-    def adjust_brightness(
-        self, image: np.ndarray, target_brightness: float = 127
-    ) -> np.ndarray:
-        """Adjust the brightness of the given image.
-
-        Args:
-            image: Image to adjust the brightness of.
-            target_brightness: Target brightness value [0,255] (default: {127})
-
-        Returns:
-            Image with adjusted brightness.
-        """
-        avg_brightness = np.mean(image)
-        adjustment_factor = target_brightness / avg_brightness
-        adjusted_image = cv2.convertScaleAbs(image, alpha=adjustment_factor, beta=0)
-        return adjusted_image
-
     def on_raw_image(self, image: Image) -> None:
         """Callback function for the raw image subscriber.
 
@@ -301,8 +287,8 @@ class CameraPreprocessing(Node):
         (downscale, brightness, undistortion, bird's eye view) runs for
         /camera/image/undistorted, /camera/image/bev and the views with the source
         "undistorted". The views with the source "raw" are one remap of the raw
-        image, scaled with the same brightness factor. All images keep the header of
-        the raw image (time stamp of the camera).
+        image, scaled to TARGET_BRIGHTNESS instead of PIPELINE_BRIGHTNESS. All
+        images keep the header of the raw image (time stamp of the camera).
 
         Args:
             image: Raw image from the camera.
@@ -319,7 +305,8 @@ class CameraPreprocessing(Node):
             except CvBridgeError as e:
                 self.get_logger().error(f"CvBridge Error: {e}")
                 return
-        factor = brightness_factor(raw, TARGET_BRIGHTNESS)
+        factor = brightness_factor(raw, PIPELINE_BRIGHTNESS)
+        factor_raw_views = brightness_factor(raw, TARGET_BRIGHTNESS)
 
         publish_undistorted = (
             self.undistorted_image_publisher.get_subscription_count() > 0
@@ -354,7 +341,7 @@ class CameraPreprocessing(Node):
             with Timer(name=f"bev {size} {bev.source}", filter_strength=40):
                 if bev.source == SOURCE_RAW:
                     img_view = cv2.convertScaleAbs(
-                        bev.from_raw(raw), alpha=factor, beta=0
+                        bev.from_raw(raw), alpha=factor_raw_views, beta=0
                     )
                 else:
                     img_view = bev.view.warp(img_undistorted)

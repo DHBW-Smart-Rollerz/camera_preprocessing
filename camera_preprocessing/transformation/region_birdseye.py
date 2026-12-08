@@ -40,7 +40,8 @@ from camera_preprocessing.transformation.coordinate_transform import Unit
 # <BEV_TOPIC_PREFIX>_<name>, e.g. /camera/image/bev_wide
 BEV_TOPIC_PREFIX = "/camera/image/bev"
 VIEW_NAME = re.compile(r"[a-z][a-z0-9_]*")
-# Mean brightness of the preprocessed images (camera_preprocessing_node)
+# Mean brightness [0, 255] of the views from the raw image (camera_preprocessing_node),
+# the brightness of the parking training data
 TARGET_BRIGHTNESS = 50
 
 if TYPE_CHECKING:
