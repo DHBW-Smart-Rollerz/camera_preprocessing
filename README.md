@@ -117,3 +117,82 @@ The topics are defined as ros_parameters:
 - **image_topic**: ROS topic from which raw camera images are received (default: `"/camera/image_raw"`).
 - **undistorted_publisher_topic**: ROS topic to which the undistorted images are published (default: `"/camera/undistorted"`).
 - **birds_eye_publisher_topic**: ROS topic to which the bird's eye view images are published (default: `"/camera/birds_eye"`).
+- **bev_view_topic_prefix**: Prefix of the topics of the additional bird's eye views, a view `<name>` is published on `<prefix>_<name>` (default: `"/camera/image/bev"`).
+- **bev_views**: Names of additional bird's eye views of freely chosen regions (default: none, `[""]`: none). Each name needs a section `bev_view.<name>` with `x_range` (mm forward, `[min, max]`), `y_range` (mm to the left, `[min, max]`) and `resolution` (mm per px). The name is part of the topic (`/camera/image/bev_<name>`), see [Additional bird's eye views](#additional-birds-eye-views).
+
+### Additional bird's eye views
+
+Besides the regular bird's eye view (fixed region of about x = -120..1280 mm, y = -920..1000 mm), the node can publish bird's eye views of any rectangle on the ground with any resolution (`RegionBirdseye`). Every view gets its own topic named after the view, on the same level as the regular bird's eye view (scheme `/<source>/<type>/<optional sub-topic>`):
+
+```
+<bev_view_topic_prefix>_<name>      e.g. /camera/image/bev_wide
+```
+
+The name may contain lowercase letters, digits and `_` and starts with a letter. The topic does not contain the region: a subscriber needs the same `x_range`, `y_range` and `resolution` for the conversion between px and mm (e.g. the section `parking_bev` of `src/parking/config/model.yaml`). The image size shows a mismatch, e.g. 800 x 717 px for the values below.
+
+Add a view in `config/ros_params.yaml`:
+
+```yaml
+bev_views: ["wide", "near"]
+bev_view:
+  wide: {x_range: [-150.0, 2000.0], y_range: [-1200.0, 1200.0], resolution: 3.0}
+  near: {x_range: [0.0, 1000.0], y_range: [-500.0, 500.0], resolution: 2.0}
+```
+
+or with one line in the node (`camera_preprocessing_node.py`):
+
+```python
+self.add_bev_view("near", x_range=(0, 1000), y_range=(-500, 500), resolution=2.0)
+```
+
+A subscriber computes the topic from the name and the conversion between px and mm from the region:
+
+```python
+from camera_preprocessing.transformation.region_birdseye import (
+    RegionBirdseye,
+    bev_topic_name,
+)
+
+topic = bev_topic_name("wide")  # /camera/image/bev_wide
+
+# Conversion between the pixels of the view and the vehicle frame (mm)
+view = RegionBirdseye(CoordinateTransform(), (-150, 2000), (-1200, 1200), 3.0)
+points_mm = view.pixel_to_world(pixels)
+```
+
+Image axes: up = +x (forward), right = -y (right), `x = x_range[1] - row * resolution`, `y = y_range[1] - column * resolution`. Pixels outside of the camera's field of view are black.
+
+### Own calibration of a view (`calibrate_bev_view`)
+
+A view can use its own calibration instead of `calibration_file` of the node, and is then
+computed with one remap directly from the raw image (`source: "raw"`, default). This is
+sharper in the far field and faster than downscale + undistortion + warp (0.8 ms instead of
+2.7 ms per image, measured on a laptop with i5-1145G7). Note: the regular undistortion
+(`Distortion.precompute_undistortion_map`) calls `cv2.initUndistortRectifyMap` without a
+new camera matrix, which moves the principal point to the image center (about 9 px / 4 px
+at 800 x 640). The regular bird's eye view is computed with this shifted image, the raw path
+of a view is not affected.
+
+```yaml
+bev_views: ["wide"]
+bev_view:
+  wide:
+    x_range: [-150.0, 2000.0]
+    y_range: [-1200.0, 1200.0]
+    resolution: 3.0
+    calibration_file: "config/parking_bev/calib_2026-11-26.bin"  # "": calibration of the node
+    source: "raw"  # "raw": one remap of the raw image, "undistorted": warp of the undistorted image
+```
+
+Create the calibration file from a picture of the position chessboard (intrinsics from the
+board images in `img/calib/new_lens`, full resolution):
+
+```bash
+ros2 run camera_preprocessing calibrate_bev_view \
+    --chessboard img/position/chessboard_2026-11-26.png \
+    --output config/parking_bev/calib_2026-11-26.bin \
+    --preview /tmp/bev_preview.png
+```
+
+The tool prints the reprojection error, the camera position and its tilt/yaw. The file is
+only read by the node (never overwritten). Calibrate again whenever the camera was moved.

@@ -43,6 +43,7 @@ setup(
         "console_scripts": [
             "camera_preprocessing_node = camera_preprocessing.camera_preprocessing_node:main",  # noqa: E501
             "camera_calibration_node = camera_preprocessing.camera_calibration_node:main",  # noqa: E501
+            "calibrate_bev_view = camera_preprocessing.calibrate_bev_view:main",
         ],
     },
 )
