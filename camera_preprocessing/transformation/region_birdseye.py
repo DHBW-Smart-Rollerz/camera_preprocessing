@@ -7,10 +7,10 @@ undistorted image with the same calibration for any rectangle on the ground and 
 resolution, e.g. a larger region for parking. It does not change the regular bird's
 eye view, which other nodes rely on.
 
-camera_preprocessing publishes every configured view on its own topic, whose name
-contains the region and the resolution (bev_topic_name), e.g.
-/camera/image/bev/x_m150_2000/y_m1200_1200/r3. A subscriber computes the topic from
-the same values, so the image and its conversion between px and mm always match.
+camera_preprocessing publishes every configured view on its own topic named after
+the view (bev_topic_name), e.g. the view "wide" on /camera/image/bev_wide. A
+subscriber needs the same region and resolution for the conversion between px and
+mm; the size of the image (RegionBirdseye.size) shows a mismatch.
 
 Image axes: up = +x (forward), right = -y (right), like the regular bird's eye view.
 The image is a linear map of the ground (vehicle frame of the calibration, mm):
@@ -28,6 +28,7 @@ conversion between pixels and mm, not the image.
 
 from __future__ import annotations
 
+import re
 from typing import TYPE_CHECKING
 
 import cv2
@@ -35,8 +36,12 @@ import numpy as np
 
 from camera_preprocessing.transformation.coordinate_transform import Unit
 
-# Topic of the regular bird's eye view, the region views are published below it
+# Topic of the regular bird's eye view, an additional view <name> is published on
+# <BEV_TOPIC_PREFIX>_<name>, e.g. /camera/image/bev_wide
 BEV_TOPIC_PREFIX = "/camera/image/bev"
+VIEW_NAME = re.compile(r"[a-z][a-z0-9_]*")
+# Mean brightness of the preprocessed images (camera_preprocessing_node)
+TARGET_BRIGHTNESS = 50
 
 if TYPE_CHECKING:
     from camera_preprocessing.transformation.coordinate_transform import (
@@ -127,16 +132,85 @@ class RegionBirdseye:
             correction=config.get("ground_correction"),
         )
 
-    def topic_name(self, prefix: str = BEV_TOPIC_PREFIX) -> str:
-        """Return the topic of this view (see bev_topic_name).
+    def raw_maps(
+        self,
+        camera_matrix: np.ndarray,
+        dist_coeffs: np.ndarray,
+        target_size: tuple[int, int],
+        raw_size: tuple[int, int],
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Compute the remap maps from the raw camera image into this view.
+
+        Combines the downscaling to target_size, the undistortion and the warp into
+        one remap: a single interpolation from the full resolution instead of three,
+        sharper in the far range and faster. The field of view (black area) is the
+        same as with warp(): pixels outside of the undistorted image of target_size
+        stay black.
 
         Args:
-            prefix: Topic of the regular bird's eye view.
+            camera_matrix: Camera matrix (3, 3) of the undistorted image of
+                target_size (new_camera_matrix of the calibration).
+            dist_coeffs: Distortion coefficients of the calibration.
+            target_size: Width, height of the undistorted image.
+            raw_size: Width, height of the raw camera image.
 
         Returns:
-            The topic name.
+            Fixed point maps (map1, map2) for cv2.remap.
         """
-        return bev_topic_name(self.x_range, self.y_range, self.resolution, prefix)
+        u, v = np.meshgrid(
+            np.arange(self.size[0], dtype=np.float64),
+            np.arange(self.size[1], dtype=np.float64),
+        )
+        pixels = np.stack([u.ravel(), v.ravel()], axis=1)
+        undistorted = apply_homography(self.homography, pixels)
+        inside = (
+            (undistorted[:, 0] >= 0)
+            & (undistorted[:, 0] <= target_size[0] - 1)
+            & (undistorted[:, 1] >= 0)
+            & (undistorted[:, 1] <= target_size[1] - 1)
+        )
+
+        # Undistorted -> distorted pixel of target_size (distortion model of OpenCV)
+        normalized = (
+            np.hstack([undistorted, np.ones((len(undistorted), 1))])
+            @ np.linalg.inv(camera_matrix).T
+        )
+        distorted, _ = cv2.projectPoints(
+            normalized.reshape(-1, 1, 3),
+            np.zeros(3),
+            np.zeros(3),
+            camera_matrix,
+            dist_coeffs,
+        )
+        distorted = distorted.reshape(-1, 2)
+        # target_size -> raw image (cv2.resize, pixel centers)
+        scale = np.array(raw_size, float) / np.array(target_size, float)
+        raw = (distorted + 0.5) * scale - 0.5
+        raw[~inside] = -10.0  # Outside of the image: border value (black)
+
+        map_x = raw[:, 0].reshape(self.size[1], self.size[0]).astype(np.float32)
+        map_y = raw[:, 1].reshape(self.size[1], self.size[0]).astype(np.float32)
+        return cv2.convertMaps(map_x, map_y, cv2.CV_16SC2)
+
+    @staticmethod
+    def warp_raw(raw: np.ndarray, maps: tuple[np.ndarray, np.ndarray]) -> np.ndarray:
+        """Transform the raw camera image into this view with maps of raw_maps().
+
+        Args:
+            raw: Raw grayscale camera image (raw_size of raw_maps).
+            maps: Maps of raw_maps().
+
+        Returns:
+            The bird's eye view, black outside of the camera's field of view.
+        """
+        return cv2.remap(
+            raw,
+            maps[0],
+            maps[1],
+            cv2.INTER_LINEAR,
+            borderMode=cv2.BORDER_CONSTANT,
+            borderValue=0,
+        )
 
     def warp(self, undistorted: np.ndarray) -> np.ndarray:
         """Transform the undistorted image into this bird's eye view.
@@ -208,6 +282,22 @@ class RegionBirdseye:
         return np.stack([u, v], axis=1)
 
 
+def brightness_factor(image: np.ndarray, target: float = TARGET_BRIGHTNESS) -> float:
+    """Return the factor that scales the mean brightness of the image to the target.
+
+    The preprocessed images are scaled with cv2.convertScaleAbs(image, alpha=factor).
+    The mean of every 4th pixel is used, it equals the mean of the downscaled image.
+
+    Args:
+        image: Grayscale camera image (raw or downscaled).
+        target: Target mean brightness [0, 255].
+
+    Returns:
+        The factor.
+    """
+    return target / max(float(np.mean(image[::4, ::4])), 1.0)
+
+
 def apply_homography(homography: np.ndarray, points: np.ndarray) -> np.ndarray:
     """Apply a homography (3, 3) to points.
 
@@ -223,43 +313,27 @@ def apply_homography(homography: np.ndarray, points: np.ndarray) -> np.ndarray:
     return result[:, :2] / result[:, 2:]
 
 
-def bev_topic_name(
-    x_range: tuple[float, float] | list[float],
-    y_range: tuple[float, float] | list[float],
-    resolution: float,
-    prefix: str = BEV_TOPIC_PREFIX,
-) -> str:
-    """Return the topic of the bird's eye view of a region on the ground.
+def bev_topic_name(name: str, prefix: str = BEV_TOPIC_PREFIX) -> str:
+    """Return the topic of an additional bird's eye view: <prefix>_<name>.
 
-    The name contains the region and the resolution:
-    <prefix>/x_<start>_<end>/y_<start>_<end>/r<resolution>, all in mm. ROS 2 topic
-    names allow neither "-" nor "." and no token may start with a digit, so a minus
-    is written as "m" and a decimal point as "p", e.g. x_range (-150, 2000), y_range
-    (-1200, 1200) and 2.5 mm/px give /camera/image/bev/x_m150_2000/y_m1200_1200/r2p5.
+    The topic stays on the level of the regular bird's eye view (scheme
+    /<source>/<type>/<optional sub-topic>), e.g. the view "wide" is published on
+    /camera/image/bev_wide next to /camera/image/bev.
 
     Args:
-        x_range: Region on the ground in driving direction (min, max) in mm.
-        y_range: Region on the ground to the left (min, max) in mm.
-        resolution: Size of a pixel in mm.
+        name: Name of the view (bev_views of camera_preprocessing): lowercase
+            letters, digits and "_", starting with a letter.
         prefix: Topic of the regular bird's eye view.
 
     Returns:
         The topic name.
+
+    Raises:
+        ValueError: If the name is not a valid part of a topic name.
     """
-    x = f"x_{_topic_number(x_range[0])}_{_topic_number(x_range[1])}"
-    y = f"y_{_topic_number(y_range[0])}_{_topic_number(y_range[1])}"
-    return f"{prefix.rstrip('/')}/{x}/{y}/r{_topic_number(resolution)}"
-
-
-def _topic_number(value: float) -> str:
-    """Write a number for a topic name: "-" -> "m", "." -> "p" (up to 3 decimals).
-
-    Args:
-        value: The number.
-
-    Returns:
-        The number as part of a topic name, e.g. -150 -> "m150", 2.5 -> "2p5".
-    """
-    text = f"{abs(float(value)):.3f}".rstrip("0").rstrip(".")
-    sign = "m" if round(float(value), 3) < 0 else ""
-    return sign + text.replace(".", "p")
+    if not VIEW_NAME.fullmatch(name):
+        raise ValueError(
+            f"Invalid name '{name}' of a bird's eye view: lowercase letters, digits "
+            "and '_', starting with a letter"
+        )
+    return f"{prefix.rstrip('/')}_{name}"

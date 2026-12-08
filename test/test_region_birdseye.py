@@ -12,6 +12,7 @@ from camera_preprocessing.transformation.region_birdseye import (
     RegionBirdseye,
     apply_homography,
     bev_topic_name,
+    brightness_factor,
 )
 
 IMAGE_SIZE = (800, 640)  # Width, height of the undistorted image
@@ -143,31 +144,55 @@ def test_invalid_region(transform):
 
 
 @pytest.mark.parametrize(
-    ("x_range", "y_range", "resolution", "expected"),
+    ("name", "prefix", "expected"),
     [
-        (
-            (-150, 2000),
-            (-1200, 1200),
-            3.0,
-            "/camera/image/bev/x_m150_2000/y_m1200_1200/r3",
-        ),
-        (
-            [-500.0, 2000.0],
-            [-1200.0, 1200.0],
-            2.5,
-            "/camera/image/bev/x_m500_2000/y_m1200_1200/r2p5",
-        ),
-        ((0, 1000.25), (-0.5, 0.0), 10, "/camera/image/bev/x_0_1000p25/y_m0p5_0/r10"),
+        ("wide", "/camera/image/bev", "/camera/image/bev_wide"),
+        ("parking_2", "/camera/image/bev/", "/camera/image/bev_parking_2"),
+        ("near", "/sim/bev", "/sim/bev_near"),
     ],
 )
-def test_topic_name(x_range, y_range, resolution, expected):
-    """The topic contains the region and the resolution and is a valid ROS name."""
-    topic = bev_topic_name(x_range, y_range, resolution)
+def test_topic_name(name, prefix, expected):
+    """A view is published next to the regular bev, the topic is a valid ROS name."""
+    topic = bev_topic_name(name, prefix)
     assert topic == expected
     validate_topic_name(topic)  # Raises if invalid
 
 
-def test_topic_name_prefix(birdseye):
-    """The view gives the topic of its region, the prefix is configurable."""
-    assert birdseye.topic_name() == "/camera/image/bev/x_m150_2000/y_m1200_1200/r3"
-    assert birdseye.topic_name("/sim/bev/") == "/sim/bev/x_m150_2000/y_m1200_1200/r3"
+@pytest.mark.parametrize("name", ["", "Wide", "2wide", "wide-1", "x/y", "wide.1"])
+def test_topic_name_invalid(name):
+    """Names that are no valid part of a topic name are rejected."""
+    with pytest.raises(ValueError, match="Invalid name"):
+        bev_topic_name(name)
+
+
+def test_raw_maps_match_warp_without_distortion(transform):
+    """Without distortion and scaling the raw path equals the warp of the image."""
+    view = RegionBirdseye(transform, (300.0, 1500.0), (-600.0, 600.0), 5.0)
+    image = ground_image(transform)
+    maps = view.raw_maps(transform.K, np.zeros(5), IMAGE_SIZE, IMAGE_SIZE)
+    raw_path = RegionBirdseye.warp_raw(image, maps).astype(int)
+    warped = view.warp(image).astype(int)
+    inner = (slice(5, -5), slice(5, -5))  # Interpolation differs at the border
+    assert np.mean(np.abs(raw_path[inner] - warped[inner])) < 2.0
+
+
+def test_raw_maps_scale_to_raw_size(transform):
+    """A raw image of twice the size gives the same view (pixel centers)."""
+    view = RegionBirdseye(transform, (300.0, 1500.0), (-600.0, 600.0), 5.0)
+    image = ground_image(transform)
+    raw = np.repeat(np.repeat(image, 2, axis=0), 2, axis=1)
+    maps_small = view.raw_maps(transform.K, np.zeros(5), IMAGE_SIZE, IMAGE_SIZE)
+    maps_raw = view.raw_maps(
+        transform.K, np.zeros(5), IMAGE_SIZE, (2 * IMAGE_SIZE[0], 2 * IMAGE_SIZE[1])
+    )
+    small = RegionBirdseye.warp_raw(image, maps_small).astype(int)
+    large = RegionBirdseye.warp_raw(raw, maps_raw).astype(int)
+    inner = (slice(5, -5), slice(5, -5))
+    assert np.mean(np.abs(small[inner] - large[inner])) < 3.0
+
+
+def test_brightness_factor():
+    """The factor scales the mean to the target."""
+    image = np.full((40, 40), 100, np.uint8)
+    assert brightness_factor(image, 50) == pytest.approx(0.5)
+    assert brightness_factor(np.zeros((8, 8), np.uint8), 50) == pytest.approx(50.0)
