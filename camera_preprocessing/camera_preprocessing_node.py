@@ -9,8 +9,8 @@ import numpy as np
 import rclpy
 from ament_index_python.packages import get_package_share_directory
 from cv_bridge import CvBridge, CvBridgeError
-from rclpy.node import Node
 from sensor_msgs.msg import Image
+from smarty_utils.frame_tracing import TracedNode
 from std_msgs.msg import Header
 from timing.timer import Timer
 
@@ -19,7 +19,7 @@ from camera_preprocessing.transformation.calibration import Calibration
 from camera_preprocessing.transformation.distortion import Distortion
 
 
-class CameraPreprocessing(Node):
+class CameraPreprocessing(TracedNode):
     """CameraPreprocessing Node."""
 
     def __init__(self):
