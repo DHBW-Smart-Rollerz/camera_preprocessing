@@ -11,6 +11,7 @@ from ament_index_python.packages import get_package_share_directory
 from cv_bridge import CvBridge, CvBridgeError
 from rclpy.node import Node
 from sensor_msgs.msg import Image
+from std_msgs.msg import Header
 from timing.timer import Timer
 
 from camera_preprocessing.transformation.birds_eyed_view import Birdseye
@@ -134,33 +135,36 @@ class CameraPreprocessing(Node):
 
         with Timer(name="undistortion", filter_strength=40):
             img_undistorted = self.distorter.undistort_image(cv_img)
-        self.publish_image_undistorted(img_undistorted)
 
         with Timer(name="birds_eye", filter_strength=40):
             img_birds_eye = self.bird.transform_img(img_undistorted)
 
         with Timer(name="publish", filter_strength=40):
-            self.publish_image_undistorted(img_undistorted)
-            self.publish_image_birds_eye(img_birds_eye)
+            # Both images keep the header of the raw image, so every result
+            # computed from them can be traced back to the camera frame
+            self.publish_image_undistorted(img_undistorted, image.header)
+            self.publish_image_birds_eye(img_birds_eye, image.header)
 
         Timer().print()
 
-    def publish_image_undistorted(self, image_cv2: np.ndarray) -> None:
+    def publish_image_undistorted(self, image_cv2: np.ndarray, header: Header) -> None:
         """Publish the undistorted image.
 
         Args:
             image_cv2: Image to publish in OpenCV format.
+            header: Header of the raw camera image the image was computed from.
         """
-        image_msg = self.bridge.cv2_to_imgmsg(image_cv2, "8UC1")
+        image_msg = self.bridge.cv2_to_imgmsg(image_cv2, "8UC1", header=header)
         self.undistorted_image_publisher.publish(image_msg)
 
-    def publish_image_birds_eye(self, image_cv2: np.ndarray) -> None:
+    def publish_image_birds_eye(self, image_cv2: np.ndarray, header: Header) -> None:
         """Publish the bird's eye view image.
 
         Args:
             image_cv2: Image to publish in OpenCV format.
+            header: Header of the raw camera image the image was computed from.
         """
-        image_msg = self.bridge.cv2_to_imgmsg(image_cv2, "8UC1")
+        image_msg = self.bridge.cv2_to_imgmsg(image_cv2, "8UC1", header=header)
         self.birds_eye_publisher.publish(image_msg)
 
 
