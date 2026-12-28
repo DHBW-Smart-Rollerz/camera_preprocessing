@@ -11,6 +11,7 @@
   <depend>sensor_msgs</depend>
   <depend>cv_bridge</depend>
   <depend>timing</depend>
+  <depend>smarty_utils</depend>
   <depend>setup_utils</depend>
 
   <test_depend>ament_copyright</test_depend>
