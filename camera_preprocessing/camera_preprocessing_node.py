@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -179,6 +180,13 @@ class CameraPreprocessing(Node):
             Image, birds_eye_publisher_topic, IMAGE_QUEUE
         )
 
+        # The views from the raw image (e.g. the parking view) are computed and
+        # published in this thread while the regular pipeline runs: they do not wait
+        # for downscale, undistortion and bird's eye view (OpenCV releases the GIL).
+        self.raw_view_worker = ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="raw_views"
+        )
+
         self.get_logger().info("CameraPreprocessing node initialized")
 
     def bev_view_config(self, name: str) -> dict[str, list[float] | float | str]:
@@ -315,6 +323,14 @@ class CameraPreprocessing(Node):
         views = [
             bev for bev in self.bev_views if bev.publisher.get_subscription_count()
         ]
+        raw_views = [bev for bev in views if bev.source == SOURCE_RAW]
+        raw_done = (
+            self.raw_view_worker.submit(
+                self.publish_raw_views, raw_views, raw, factor_raw_views, image
+            )
+            if raw_views
+            else None
+        )
         need_undistorted = (
             publish_undistorted
             or publish_birds_eye
@@ -337,17 +353,33 @@ class CameraPreprocessing(Node):
             self.publish(self.birds_eye_publisher, img_birds_eye, image)
 
         for bev in views:
+            if bev.source == SOURCE_RAW:
+                continue  # Worker thread
             size = f"{bev.view.size[0]}x{bev.view.size[1]}"
             with Timer(name=f"bev {size} {bev.source}", filter_strength=40):
-                if bev.source == SOURCE_RAW:
-                    img_view = cv2.convertScaleAbs(
-                        bev.from_raw(raw), alpha=factor_raw_views, beta=0
-                    )
-                else:
-                    img_view = bev.view.warp(img_undistorted)
+                img_view = bev.view.warp(img_undistorted)
             self.publish(bev.publisher, img_view, image)
+        if raw_done is not None:
+            raw_done.result()  # Before the next image and before printing the timers
 
         Timer().print()
+
+    def publish_raw_views(
+        self, views: list[BevView], raw: np.ndarray, factor: float, image: Image
+    ) -> None:
+        """Compute and publish the views with the source "raw" (worker thread).
+
+        Args:
+            views: Views with the source "raw" that have subscribers.
+            raw: Raw camera image (grayscale).
+            factor: Brightness factor of the views from the raw image.
+            image: Raw image message (header with the time stamp of the camera).
+        """
+        for bev in views:
+            size = f"{bev.view.size[0]}x{bev.view.size[1]}"
+            with Timer(name=f"bev {size} {bev.source}", filter_strength=40):
+                img_view = cv2.convertScaleAbs(bev.from_raw(raw), alpha=factor, beta=0)
+            self.publish(bev.publisher, img_view, image)
 
     def publish(self, publisher: Publisher, image_cv2: np.ndarray, raw: Image) -> None:
         """Publish an image with the header of the raw image.
