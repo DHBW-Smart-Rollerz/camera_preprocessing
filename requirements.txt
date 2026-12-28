@@ -1,7 +1,9 @@
 matplotlib
-numpy
-opencv_python
+# cv_bridge of ROS 2 Jazzy is built against numpy 1.x and OpenCV 4: newer
+# versions (pulled in by an unpinned opencv_python or scipy) break it
+numpy<2
+opencv_python<4.12
 pytest
 PyYAML
-scipy
+scipy<1.18
 setuptools
